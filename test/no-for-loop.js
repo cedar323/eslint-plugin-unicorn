@@ -41,6 +41,12 @@ test({
 			}
 		`,
 		outdent`
+			for (let i = 0, j = array.length; i < j; i++) {
+				const element = array[i];
+				console.log(j, element);
+			}
+		`,
+		outdent`
 			for (let {i} = 0; i < arr.length; i++) {
 				const el = arr[i];
 				console.log(i, el);
@@ -266,6 +272,14 @@ test({
 				console.log(i, el);
 			}
 			console.log(el);
+		`),
+
+		// Cached length is used outside of the loop, fixer should not apply
+		testCase(outdent`
+			for (var i = 0, j = arr.length; i < j; i++) {
+				console.log(arr[i]);
+			}
+			console.log(j);
 		`),
 
 		// Complex element declarations
@@ -722,6 +736,27 @@ test({
 			const someArray = getSomeArray();
 			for (const element of someArray) {
 				console.log(element);
+			}
+		`),
+
+		// With cached array length.
+		testCase(outdent`
+			for (let i = 0, j = arr.length; i < j; i += 1) {
+				console.log(arr[i]);
+			}
+		`, outdent`
+			for (const element of arr) {
+				console.log(element);
+			}
+		`),
+		testCase(outdent`
+			for (let index = 0, length = items.length; index < length; index += 1) {
+				const item = items[index];
+				console.log(index, item);
+			}
+		`, outdent`
+			for (const [index, item] of items.entries()) {
+				console.log(index, item);
 			}
 		`),
 	],

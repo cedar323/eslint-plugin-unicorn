@@ -117,6 +117,64 @@ const getIndexIdentifierName = forStatement => {
 	return variableDeclarator.id.name;
 };
 
+const getLengthPropertyObject = node => {
+	if (
+		node?.type !== 'MemberExpression'
+		|| node.computed
+		|| node.object.type !== 'Identifier'
+		|| node.property.type !== 'Identifier'
+		|| node.property.name !== 'length'
+	) {
+		return;
+	}
+
+	return node.object;
+};
+
+const getLoopInitData = forStatement => {
+	const {init: variableDeclaration} = forStatement;
+
+	if (
+		!variableDeclaration
+		|| variableDeclaration.type !== 'VariableDeclaration'
+		|| variableDeclaration.declarations.length === 0
+		|| variableDeclaration.declarations.length > 2
+	) {
+		return;
+	}
+
+	if (variableDeclaration.declarations.length === 1) {
+		const indexIdentifierName = getIndexIdentifierName(forStatement);
+		return indexIdentifierName && {indexIdentifierName};
+	}
+
+	const indexDeclarators = variableDeclaration.declarations.filter(variableDeclarator =>
+		variableDeclarator.id.type === 'Identifier' && isLiteralZero(variableDeclarator.init));
+
+	if (indexDeclarators.length !== 1) {
+		return;
+	}
+
+	const [indexDeclarator] = indexDeclarators;
+	const lengthDeclarator = variableDeclaration.declarations.find(variableDeclarator => variableDeclarator !== indexDeclarator);
+
+	if (lengthDeclarator.id.type !== 'Identifier') {
+		return;
+	}
+
+	const cachedLengthArrayIdentifier = getLengthPropertyObject(lengthDeclarator.init);
+
+	if (!cachedLengthArrayIdentifier) {
+		return;
+	}
+
+	return {
+		indexIdentifierName: indexDeclarator.id.name,
+		cachedLengthIdentifierName: lengthDeclarator.id.name,
+		cachedLengthArrayIdentifier,
+	};
+};
+
 const getStrictComparisonOperands = binaryExpression => {
 	if (binaryExpression.operator === '<') {
 		return {
@@ -146,32 +204,38 @@ const getArrayIdentifierFromBinaryExpression = (binaryExpression, indexIdentifie
 		return;
 	}
 
-	if (greater.type !== 'MemberExpression') {
-		return;
-	}
-
-	if (
-		greater.object.type !== 'Identifier'
-		|| greater.property.type !== 'Identifier'
-	) {
-		return;
-	}
-
-	if (greater.property.name !== 'length') {
-		return;
-	}
-
-	return greater.object;
+	return getLengthPropertyObject(greater);
 };
 
-const getArrayIdentifier = (forStatement, indexIdentifierName) => {
+const getArrayIdentifierFromCachedLength = (binaryExpression, {indexIdentifierName, cachedLengthIdentifierName, cachedLengthArrayIdentifier}) => {
+	const operands = getStrictComparisonOperands(binaryExpression);
+
+	if (!operands) {
+		return;
+	}
+
+	const {lesser, greater} = operands;
+
+	if (
+		isIdentifierWithName(lesser, indexIdentifierName)
+		&& isIdentifierWithName(greater, cachedLengthIdentifierName)
+	) {
+		return cachedLengthArrayIdentifier;
+	}
+};
+
+const getArrayIdentifier = (forStatement, loopInitData) => {
 	const {test} = forStatement;
 
 	if (!test || test.type !== 'BinaryExpression') {
 		return;
 	}
 
-	return getArrayIdentifierFromBinaryExpression(test, indexIdentifierName);
+	if (loopInitData.cachedLengthIdentifierName) {
+		return getArrayIdentifierFromCachedLength(test, loopInitData);
+	}
+
+	return getArrayIdentifierFromBinaryExpression(test, loopInitData.indexIdentifierName);
 };
 
 const isLiteralOnePlusIdentifierWithName = (node, identifierName) => {
@@ -324,6 +388,9 @@ const isIndexVariableAssignedToInTheLoopBody = (indexVariable, bodyScope) =>
 		.filter(reference => scopeContains(bodyScope, reference.from))
 		.some(inBodyReference => inBodyReference.isWrite());
 
+const isVariableUsedInTheLoopBody = (variable, bodyScope) =>
+	variable.references.some(reference => scopeContains(bodyScope, reference.from));
+
 const someVariablesLeakOutOfTheLoop = (forStatement, variables, forScope) =>
 	variables.some(variable => !variable.references.every(reference => scopeContains(forScope, reference.from) || nodeContains(forStatement, reference.identifier)));
 
@@ -336,13 +403,15 @@ const create = context => {
 	const {scopeManager} = sourceCode;
 
 	context.on('ForStatement', node => {
-		const indexIdentifierName = getIndexIdentifierName(node);
+		const loopInitData = getLoopInitData(node);
 
-		if (!indexIdentifierName) {
+		if (!loopInitData) {
 			return;
 		}
 
-		const arrayIdentifier = getArrayIdentifier(node, indexIdentifierName);
+		const {indexIdentifierName, cachedLengthIdentifierName} = loopInitData;
+
+		const arrayIdentifier = getArrayIdentifier(node, loopInitData);
 		if (!arrayIdentifier) {
 			return;
 		}
@@ -372,6 +441,15 @@ const create = context => {
 		}
 
 		const indexVariable = resolveIdentifierName(indexIdentifierName, bodyScope);
+		const cachedLengthVariable = cachedLengthIdentifierName && resolveIdentifierName(cachedLengthIdentifierName, bodyScope);
+
+		if (!indexVariable) {
+			return;
+		}
+
+		if (cachedLengthVariable && isVariableUsedInTheLoopBody(cachedLengthVariable, bodyScope)) {
+			return;
+		}
 
 		if (isIndexVariableAssignedToInTheLoopBody(indexVariable, bodyScope)) {
 			return;
@@ -418,7 +496,7 @@ const create = context => {
 				return typeAnnotation && !isArrayType(typeAnnotation, scope);
 			});
 
-		const shouldFix = !someVariablesLeakOutOfTheLoop(node, [indexVariable, elementVariable].filter(Boolean), forScope)
+		const shouldFix = !someVariablesLeakOutOfTheLoop(node, [indexVariable, cachedLengthVariable, elementVariable].filter(Boolean), forScope)
 			&& !elementNode?.id.typeAnnotation
 			&& !(hasNonArrayTypeAnnotation && shouldGenerateIndex);
 
